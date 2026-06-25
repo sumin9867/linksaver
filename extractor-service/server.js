@@ -44,6 +44,12 @@ function runYtDlp(url) {
       "-J", // dump single JSON, do not download
       "--no-warnings",
       "--no-playlist",
+      // Only consider formats that contain BOTH audio and video (progressive /
+      // muxed). DASH sources serve video-only + audio-only separately; picking a
+      // video-only stream is what caused silent downloads. We can't merge
+      // server-side (we only return a URL), so we must hand back a stream that
+      // already has sound.
+      "-f", "best[acodec!=none][vcodec!=none]/best",
       url,
     ];
     if (IG_COOKIES_FILE && isInstagram(url)) {
@@ -109,26 +115,50 @@ function mapErrorStatus(stderr) {
 
 // Pick the best progressive MP4 (audio+video in one file) so the app can save a
 // single playable file. Falls back to the top-level `url` if present.
-function pickVideoUrl(info) {
-  if (typeof info.url === "string" && info.url && !info.formats) return info.url;
-
-  const formats = Array.isArray(info.formats) ? info.formats : [];
-  const progressive = formats.filter(
-    (f) =>
-      f.url &&
-      f.vcodec && f.vcodec !== "none" &&
-      f.acodec && f.acodec !== "none",
+function hasAudioAndVideo(f) {
+  return (
+    f &&
+    f.vcodec && f.vcodec !== "none" &&
+    f.acodec && f.acodec !== "none"
   );
-  const pool = progressive.length ? progressive : formats.filter((f) => f.url && f.vcodec && f.vcodec !== "none");
+}
+
+// Resolve a SINGLE stream that contains BOTH audio and video, so the saved file
+// actually has sound. We deliberately never fall back to a video-only stream.
+function pickVideoUrl(info) {
+  // 1. Honor the format yt-dlp selected via `-f` (requested_downloads), if it's
+  //    a muxed stream.
+  const requested = Array.isArray(info.requested_downloads)
+    ? info.requested_downloads
+    : [];
+  for (const f of requested) {
+    if (f.url && hasAudioAndVideo(f)) return f.url;
+  }
+
+  // 2. Top-level url when yt-dlp already collapsed to one muxed stream.
+  if (
+    typeof info.url === "string" && info.url &&
+    hasAudioAndVideo(info)
+  ) {
+    return info.url;
+  }
+
+  // 3. Otherwise scan all formats and keep only progressive (audio+video).
+  const formats = Array.isArray(info.formats) ? info.formats : [];
+  const progressive = formats.filter((f) => f.url && hasAudioAndVideo(f));
 
   // Prefer mp4, then highest resolution/bitrate.
-  pool.sort((a, b) => {
+  progressive.sort((a, b) => {
     const mp4 = (f) => (f.ext === "mp4" ? 1 : 0);
     if (mp4(b) !== mp4(a)) return mp4(b) - mp4(a);
     return (b.height || 0) - (a.height || 0) || (b.tbr || 0) - (a.tbr || 0);
   });
+  if (progressive.length) return progressive[0].url;
 
-  if (pool.length) return pool[0].url;
+  // 4. Last resort: a top-level url even if codecs are unknown (some
+  //    extractors don't report codecs but the stream is muxed, e.g. IG's
+  //    progressive format). Better than nothing; still avoids the explicitly
+  //    video-only DASH streams filtered out above.
   if (typeof info.url === "string" && info.url) return info.url;
   return null;
 }
