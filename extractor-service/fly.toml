@@ -1,0 +1,27 @@
+# Fly.io config. From this directory:
+#   fly launch --no-deploy   (accept this fly.toml; pick a unique app name)
+#   fly secrets set EXTRACTOR_API_KEY=your-shared-secret   (optional)
+#   fly deploy
+# Then set EXTRACTOR_SERVICE_URL (in Supabase) to https://<app>.fly.dev/extract
+app = "linksaver-extractor"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+[[http_service.checks]]
+  method = "GET"
+  path = "/health"
+  interval = "30s"
+  timeout = "5s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

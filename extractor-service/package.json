@@ -1,0 +1,16 @@
+{
+  "name": "linksaver-extractor",
+  "version": "1.0.0",
+  "description": "yt-dlp based extractor microservice for LinkSaver. POST {url} -> {video_url, caption}.",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}

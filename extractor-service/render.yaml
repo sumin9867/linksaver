@@ -1,0 +1,17 @@
+# Render.com blueprint. Push this repo to GitHub, then in Render:
+#   New ▸ Blueprint ▸ pick your repo. Render builds the Dockerfile in this dir.
+# After deploy, the service URL is https://<name>.onrender.com
+# Set EXTRACTOR_SERVICE_URL (in Supabase) to https://<name>.onrender.com/extract
+services:
+  - type: web
+    name: linksaver-extractor
+    runtime: docker
+    rootDir: extractor-service
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    plan: free
+    envVars:
+      # Optional: require callers to send Authorization: Bearer <value>.
+      # Set the SAME value as the EXTRACTOR_API_KEY secret in Supabase.
+      - key: EXTRACTOR_API_KEY
+        sync: false

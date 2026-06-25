@@ -1,0 +1,180 @@
+// LinkSaver extractor microservice.
+//
+// POST /extract  { "url": string }
+//   200 -> { "video_url": string, "caption": string }
+//   4xx/5xx -> { "error": string }
+//
+// It shells out to `yt-dlp` to resolve a direct video URL + caption for a given
+// post URL. Works without login for public Facebook / YouTube / TikTok / X / etc.
+// Instagram (and other login-walled posts) require cookies — set IG_COOKIES_FILE
+// to a Netscape-format cookies.txt to enable them (see README).
+//
+// Auth: if EXTRACTOR_API_KEY is set, callers must send `Authorization: Bearer <key>`.
+// The Supabase `extract-link` function forwards exactly that header.
+
+import { spawn } from "node:child_process";
+import express from "express";
+
+const app = express();
+app.use(express.json({ limit: "16kb" }));
+
+const PORT = process.env.PORT || 8080;
+const API_KEY = process.env.EXTRACTOR_API_KEY || "";
+const YTDLP = process.env.YTDLP_PATH || "yt-dlp";
+const IG_COOKIES_FILE = process.env.IG_COOKIES_FILE || ""; // optional cookies.txt
+const TIMEOUT_MS = Number(process.env.EXTRACT_TIMEOUT_MS || 25000);
+
+function isValidHttpUrl(value) {
+  try {
+    const u = new URL(value);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function isInstagram(url) {
+  return /(^|\.)instagram\.com/i.test(new URL(url).hostname);
+}
+
+// Run yt-dlp -J (single JSON dump) and resolve its parsed metadata.
+function runYtDlp(url) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      "-J", // dump single JSON, do not download
+      "--no-warnings",
+      "--no-playlist",
+      url,
+    ];
+    if (IG_COOKIES_FILE && isInstagram(url)) {
+      args.unshift("--cookies", IG_COOKIES_FILE);
+    }
+
+    const child = spawn(YTDLP, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject({ status: 504, message: "Extraction timed out." });
+    }, TIMEOUT_MS);
+
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject({ status: 500, message: `Failed to run yt-dlp: ${err.message}` });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0 && stdout.trim()) {
+        try {
+          resolve(JSON.parse(stdout));
+        } catch {
+          reject({ status: 502, message: "Could not parse extractor output." });
+        }
+      } else {
+        reject({ status: mapErrorStatus(stderr), message: humanizeError(stderr) });
+      }
+    });
+  });
+}
+
+// Map common yt-dlp failure strings to a user-facing message + HTTP status.
+function humanizeError(stderr) {
+  const s = stderr.toLowerCase();
+  if (s.includes("login") || s.includes("cookies") || s.includes("empty media response")) {
+    return "This post requires login (private or login-walled). It can’t be downloaded.";
+  }
+  if (s.includes("private")) return "This post is private and can’t be downloaded.";
+  if (s.includes("not available") || s.includes("removed") || s.includes("404")) {
+    return "This post is unavailable or has been removed.";
+  }
+  if (s.includes("unsupported url") || s.includes("no video")) {
+    return "No downloadable video was found at this link.";
+  }
+  if (s.includes("rate") || s.includes("429")) {
+    return "The source is rate-limiting requests. Try again shortly.";
+  }
+  return "Could not extract a video from this link.";
+}
+
+function mapErrorStatus(stderr) {
+  const s = stderr.toLowerCase();
+  if (s.includes("login") || s.includes("private") || s.includes("cookies")) return 403;
+  if (s.includes("not available") || s.includes("removed") || s.includes("404")) return 404;
+  if (s.includes("rate") || s.includes("429")) return 429;
+  if (s.includes("unsupported url") || s.includes("no video")) return 422;
+  return 502;
+}
+
+// Pick the best progressive MP4 (audio+video in one file) so the app can save a
+// single playable file. Falls back to the top-level `url` if present.
+function pickVideoUrl(info) {
+  if (typeof info.url === "string" && info.url && !info.formats) return info.url;
+
+  const formats = Array.isArray(info.formats) ? info.formats : [];
+  const progressive = formats.filter(
+    (f) =>
+      f.url &&
+      f.vcodec && f.vcodec !== "none" &&
+      f.acodec && f.acodec !== "none",
+  );
+  const pool = progressive.length ? progressive : formats.filter((f) => f.url && f.vcodec && f.vcodec !== "none");
+
+  // Prefer mp4, then highest resolution/bitrate.
+  pool.sort((a, b) => {
+    const mp4 = (f) => (f.ext === "mp4" ? 1 : 0);
+    if (mp4(b) !== mp4(a)) return mp4(b) - mp4(a);
+    return (b.height || 0) - (a.height || 0) || (b.tbr || 0) - (a.tbr || 0);
+  });
+
+  if (pool.length) return pool[0].url;
+  if (typeof info.url === "string" && info.url) return info.url;
+  return null;
+}
+
+function pickCaption(info) {
+  return (
+    info.description ||
+    info.title ||
+    info.fulltitle ||
+    ""
+  ).toString();
+}
+
+app.get("/health", (_req, res) => res.json({ ok: true }));
+
+app.post("/extract", async (req, res) => {
+  // Optional bearer-token auth.
+  if (API_KEY) {
+    const auth = req.get("authorization") || "";
+    if (auth !== `Bearer ${API_KEY}`) {
+      return res.status(401).json({ error: "Unauthorized." });
+    }
+  }
+
+  const url = req.body?.url;
+  if (typeof url !== "string" || !url.trim()) {
+    return res.status(400).json({ error: "Missing required field: url." });
+  }
+  if (!isValidHttpUrl(url.trim())) {
+    return res.status(400).json({ error: "Invalid http(s) URL." });
+  }
+
+  try {
+    const info = await runYtDlp(url.trim());
+    const videoUrl = pickVideoUrl(info);
+    if (!videoUrl) {
+      return res.status(422).json({ error: "No downloadable video found at this link." });
+    }
+    return res.json({ video_url: videoUrl, caption: pickCaption(info) });
+  } catch (e) {
+    const status = e?.status || 500;
+    const message = e?.message || "Extraction failed.";
+    return res.status(status).json({ error: message });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`LinkSaver extractor listening on :${PORT}`);
+});

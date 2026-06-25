@@ -1,0 +1,9 @@
+# Minimal Supabase CLI config. Run `supabase init` to regenerate a full one,
+# or `supabase link --project-ref <ref>` to connect to a hosted project.
+
+project_id = "linksaver"
+
+[functions.extract-link]
+# The function verifies the user's JWT by default (recommended). The Flutter
+# app calls it via `client.functions.invoke`, which forwards the auth header.
+verify_jwt = true
